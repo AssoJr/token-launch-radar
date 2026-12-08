@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Radar — Token Launch Radar</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>🛰️ NEON RADAR</h1>
+    <p class="sub">Protokol DeFi yang <b>belum punya token</b>, diurutkan dari nilai launching tersirat.
+    Skor risiko transparan — setiap poin ada alasannya, bukan angka misterius.</p>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+
+<section class="controls" id="controls">
+  <label class="safe-toggle">
+    <input type="checkbox" id="safeMode" checked>
+    <span>🛡️ Mode aman buat pemula
+      <small>Sembunyikan yang berisiko tinggi. <span id="hiddenCount"></span></small>
+    </span>
+  </label>
+  <input id="search" type="search" placeholder="🔎 Cari protokol… (mis. Polymarket)">
+  <select id="catFilter"><option value="">Semua kategori</option></select>
+  <select id="chainFilter"><option value="">Semua chain</option></select>
+  <select id="riskFilter">
+    <option value="">Semua risiko</option>
+    <option value="RENDAH">Risiko rendah</option>
+    <option value="SEDANG">Risiko sedang</option>
+    <option value="TINGGI">Risiko tinggi</option>
+  </select>
+  <select id="sortBy">
+    <option value="impliedValue">Urut: nilai tersirat</option>
+    <option value="launchScore">Urut: skor launching</option>
+    <option value="riskScore">Urut: risiko terendah</option>
+    <option value="tvl">Urut: TVL terbesar</option>
+  </select>
+</section>
+
+<main id="boardView">
+  <p id="resultInfo" class="result-info"></p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr>
+      <th>#</th><th>Protokol</th><th>Kategori</th><th>TVL</th><th>7 hari</th>
+      <th>Nilai tersirat</th><th>Skor launching</th><th>Risiko</th><th></th>
+    </tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  </div>
+  <p class="foot">Data: snapshot lokal DefiLlama (<span id="snapDate"></span>). Nilai tersirat = TVL × median
+  rasio mcap/TVL protokol se-kategori yang sudah punya token. Ini perkiraan kasar, bukan janji cuan.
+  Token belum launching = belum ada yang bisa dibeli; yang bisa dilakukan sekarang adalah farming airdrop-nya.</p>
+</main>
+
+<main id="detailView" hidden></main>
+
+<script src="./data.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>
