@@ -64,3 +64,7 @@ yang bisa dilakukan sekarang adalah farming airdrop-nya dengan dompet khusus
 dan nominal kecil.
 
 Lisensi: MIT.
+
+[![make.fun](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/AssoJr/token-launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
+[![reward](https://make.fun/badge/token-radar-01/AssoJr/token-launch-radar/reward.svg)](https://make.fun/bounty/token-radar-01)
