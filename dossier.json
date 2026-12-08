@@ -1,0 +1,74 @@
+{
+  "generatedAt": "2026-12-08T17:51:06.666Z",
+  "source": "DefiLlama public API https://api.llama.fi/protocols (trimmed: tokenless protocols with TVL>$250k plus tokenized peers with mcap and TVL>$1M)",
+  "watchlist": 703,
+  "beginnerSafe": 35,
+  "byRisk": {
+    "RENDAH": 45,
+    "SEDANG": 318,
+    "TINGGI": 340
+  },
+  "top10": [
+    {
+      "rank": 1,
+      "name": "Bybit",
+      "impliedValue": 1932955199,
+      "riskScore": 35
+    },
+    {
+      "rank": 2,
+      "name": "Bitfinex",
+      "impliedValue": 1526663763,
+      "riskScore": 41
+    },
+    {
+      "rank": 3,
+      "name": "Robinhood",
+      "impliedValue": 1346650343,
+      "riskScore": 53
+    },
+    {
+      "rank": 4,
+      "name": "Unit",
+      "impliedValue": 1061273484,
+      "riskScore": 40
+    },
+    {
+      "rank": 5,
+      "name": "Bitget",
+      "impliedValue": 772858063,
+      "riskScore": 35
+    },
+    {
+      "rank": 6,
+      "name": "Sentora Curator",
+      "impliedValue": 582922165,
+      "riskScore": 37
+    },
+    {
+      "rank": 7,
+      "name": "Polymarket International",
+      "impliedValue": 516703558,
+      "riskScore": 22
+    },
+    {
+      "rank": 8,
+      "name": "Steakhouse Financial",
+      "impliedValue": 473510043,
+      "riskScore": 43
+    },
+    {
+      "rank": 9,
+      "name": "Gemini",
+      "impliedValue": 470568703,
+      "riskScore": 51
+    },
+    {
+      "rank": 10,
+      "name": "HTX",
+      "impliedValue": 450140308,
+      "riskScore": 35
+    }
+  ],
+  "note": "dossier.json ringkasan lokal; ganti dengan keluaran vendor/makefun-board.ts dari kit resmi sebelum submit bila kit menyediakannya."
+}
