@@ -1,64 +1,104 @@
-<!doctype html>
-<html lang="id">
+<!DOCTYPE html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Neon Radar — Token Launch Radar</title>
-<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
-  <div>
-    <h1>🛰️ NEON RADAR</h1>
-    <p class="sub">Protokol DeFi yang <b>belum punya token</b>, diurutkan dari nilai launching tersirat.
-    Skor risiko transparan — setiap poin ada alasannya, bukan angka misterius.</p>
+<header class="hero">
+  <div class="hero-inner">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>
+      <h1>NEON RADAR</h1></div>
+    <p class="tagline">DeFi protocols that <strong>record no token yet</strong>,
+      ranked by implied launch value. Every score prints its reasons —
+      no magic numbers.</p>
+    <div class="stat-row" id="stat-row"></div>
+    <p class="snapshot-note" id="snapshot-note"></p>
   </div>
-  <div class="stats" id="stats"></div>
 </header>
 
-<section class="controls" id="controls">
-  <label class="safe-toggle">
-    <input type="checkbox" id="safeMode" checked>
-    <span>🛡️ Mode aman buat pemula
-      <small>Sembunyikan yang berisiko tinggi. <span id="hiddenCount"></span></small>
-    </span>
-  </label>
-  <input id="search" type="search" placeholder="🔎 Cari protokol… (mis. Polymarket)">
-  <select id="catFilter"><option value="">Semua kategori</option></select>
-  <select id="chainFilter"><option value="">Semua chain</option></select>
-  <select id="riskFilter">
-    <option value="">Semua risiko</option>
-    <option value="RENDAH">Risiko rendah</option>
-    <option value="SEDANG">Risiko sedang</option>
-    <option value="TINGGI">Risiko tinggi</option>
-  </select>
-  <select id="sortBy">
-    <option value="impliedValue">Urut: nilai tersirat</option>
-    <option value="launchScore">Urut: skor launching</option>
-    <option value="riskScore">Urut: risiko terendah</option>
-    <option value="tvl">Urut: TVL terbesar</option>
-  </select>
-</section>
+<main>
+  <section class="controls" aria-label="Filters">
+    <label class="safe-toggle">
+      <span class="safe-text">
+        <strong>Beginner-safe mode</strong>
+        <small id="safe-note">Hides high-risk protocols.</small>
+      </span>
+      <input type="checkbox" id="safe-mode" checked>
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+    <input type="search" id="search" placeholder="Search protocol… (e.g. Symbiotic)"
+      aria-label="Search protocol">
+    <select id="filter-category" aria-label="Category"></select>
+    <select id="filter-chain" aria-label="Chain"></select>
+    <select id="filter-risk" aria-label="Risk level">
+      <option value="">All risk levels</option>
+      <option value="LOW">Low risk</option>
+      <option value="MEDIUM">Medium risk</option>
+      <option value="HIGH">High risk</option>
+    </select>
+    <select id="sort" aria-label="Sort by">
+      <option value="value">Sort: implied value</option>
+      <option value="tvl">Sort: TVL</option>
+      <option value="launch">Sort: launch score</option>
+      <option value="risk">Sort: lowest risk</option>
+      <option value="momentum">Sort: 7-day momentum</option>
+    </select>
+  </section>
 
-<main id="boardView">
-  <p id="resultInfo" class="result-info"></p>
-  <div class="table-wrap">
-  <table>
-    <thead><tr>
-      <th>#</th><th>Protokol</th><th>Kategori</th><th>TVL</th><th>7 hari</th>
-      <th>Nilai tersirat</th><th>Skor launching</th><th>Risiko</th><th></th>
-    </tr></thead>
-    <tbody id="rows"></tbody>
-  </table>
-  </div>
-  <p class="foot">Data: snapshot lokal DefiLlama (<span id="snapDate"></span>). Nilai tersirat = TVL × median
-  rasio mcap/TVL protokol se-kategori yang sudah punya token. Ini perkiraan kasar, bukan janji cuan.
-  Token belum launching = belum ada yang bisa dibeli; yang bisa dilakukan sekarang adalah farming airdrop-nya.</p>
+  <p class="showing" id="showing"></p>
+
+  <section class="board" aria-label="Ranked board">
+    <div class="board-head" aria-hidden="true">
+      <span>#</span><span>Protocol</span><span>Category</span><span>TVL</span>
+      <span>7 days</span><span>Implied value</span><span>Launch score</span>
+      <span>Risk</span><span></span>
+    </div>
+    <div id="rows"></div>
+    <p class="empty" id="empty" hidden>No protocol matches those filters.
+      Loosen one filter, or switch beginner-safe mode off to see the full board.</p>
+  </section>
+
+  <section class="peers" aria-label="Already trading peers">
+    <h2>Already trading — the peers that price this board</h2>
+    <p>These protocols already have a token, so they are <em>not</em> launch
+      candidates. Their market-cap-to-TVL multiples are what the radar uses
+      to value the pre-token board above.</p>
+    <div class="peer-grid" id="peer-grid"></div>
+  </section>
+
+  <section class="method" aria-label="How the value is derived">
+    <h2>How the implied value is derived</h2>
+    <ol>
+      <li><strong>Candidates</strong> record no token on DefiLlama (no gecko id,
+        no symbol) and are not wrapped, staked, bridged or exchange products.
+        Every watchlist protocol is included; below-floor protocols join it,
+        because finding them early is the point of a radar.</li>
+      <li><strong>Peer multiple:</strong> median market-cap/TVL of tokenized
+        protocols in the same category, each peer capped at 5x so one
+        moonshot cannot price the board. Thin categories use the global median.</li>
+      <li><strong>Bounded tilts:</strong> seven-day TVL momentum (x0.80-1.25)
+        and time running with no token (x0.90-1.15). They tilt the price;
+        TVL and the peer multiple set it.</li>
+      <li><strong>Risk is printed, not hidden:</strong> thin TVL, fleeing TVL,
+        young protocol, single-chain concentration and category history each
+        add explained points. Beginner-safe means low risk and TVL at least $50M.</li>
+    </ol>
+    <p class="honest">Honest note: implied value is a rough peer-based
+      estimate, not a promise. "Records no token" describes the DefiLlama
+      record, not proof no token exists. Holder concentration and mint
+      authority can only be checked once a token launches — each farm plan
+      says exactly what to verify then. Nothing here is financial advice.</p>
+  </section>
 </main>
 
-<main id="detailView" hidden></main>
+<div class="detail-backdrop" id="detail-backdrop" hidden>
+  <article class="detail" role="dialog" aria-modal="true" id="detail"></article>
+</div>
 
-<script src="./data.js"></script>
-<script src="./app.js"></script>
+<script src="z-data.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
