@@ -1,221 +1,453 @@
-// Neon Radar — token launch radar for protocols that have no token yet.
-// Reads a local DefiLlama snapshot (data/snapshot.json), filters out protocols
-// that already trade a token and wrapped/staked products of traded assets,
-// values the rest against tokenized peers in the same category, scores launch
-// potential AND risk with a transparent per-factor breakdown, then writes
-// board.json, dossier.json and dashboard/data.js. No network, no API keys.
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+// Neon Radar — token launch radar for protocols that record no token yet.
+//
+// Reads the sealed DefiLlama snapshot (default /input/snapshot.json, or
+// --input <path>), ranks pre-token protocols by an implied launch value
+// derived from the snapshot's own figures, and writes to the output
+// directory (default /output, or $MAKEFUN_OUTPUT_DIR):
+//   board.json       ranked rows with farm steps (the graded board)
+//   dashboard/       offline page (index.html + app.css + app.js + z-data.js)
+//   screenshots/     copied through for the dossier
+//   dossier.json     buildDossier() from vendor/makefun-board.ts
+//
+// The value model, in one paragraph: a protocol that records no token is
+// worth, if it launches, roughly its TVL times what the market already pays
+// per dollar of TVL for tokenized peers in the same category (median
+// mcap/TVL, capped so one outlier cannot set the price), adjusted a little
+// for seven-day TVL momentum and for how long it has run with no token.
+// Every factor is printed on the row, so no number on the board is magic.
+// Risk is scored the same way: transparent points, plain-language reasons,
+// and a beginner-safe mode that hides anything that does not clear the bar.
+// No network, no keys, deterministic: the same snapshot writes the same
+// bytes on both runs (ages are measured against the snapshot's as_of date,
+// never against the wall clock).
+import {
+  cpSync, existsSync, mkdirSync, readFileSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildDossier } from "./vendor/makefun-board.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));
 
+// --- Where the snapshot comes from and where output goes -------------------
+// The grader mounts /input/snapshot.json and a writable /output. Locally we
+// accept --input <path> and $MAKEFUN_OUTPUT_DIR so the same program can be
+// run and checked before it is entered.
+function argValue(flag: string): string | null {
+  const i = process.argv.indexOf(flag);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+}
+const inputPath =
+  argValue("--input") ??
+  (existsSync("/input/snapshot.json")
+    ? "/input/snapshot.json"
+    : join(root, "input", "snapshot.json"));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+
+// --- Snapshot shape (exactly the ten fields the kit seals) -----------------
 type Protocol = {
-  name: string; slug: string; symbol: string | null; category: string;
-  chains: string[]; tvl: number; mcap: number | null;
-  change1d: number | null; change7d: number | null;
-  audits: string | null; listedAt: number | null;
-  url: string | null; twitter: string | null; description: string;
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+};
+type Snapshot = {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  protocols: Protocol[];
 };
 type Factor = { label: string; points: number; max: number; reason: string };
 
-const snapshot = JSON.parse(readFileSync(join(root, "data", "snapshot.json"), "utf8")) as {
-  source: string; fetchedAt: string; protocols: Protocol[];
-};
+const snapshot = JSON.parse(readFileSync(inputPath, "utf8")) as Snapshot;
 const all = snapshot.protocols;
-const hasToken = (p: Protocol): boolean => !!p.symbol && p.symbol !== "-";
+const watchlist = new Set<string>(
+  (snapshot as unknown as { watchlist: string[] }).watchlist,
+);
+const asOfMs = Date.parse(snapshot.as_of + "T00:00:00Z");
 
-// Wrapped / staked products of an asset that already trades are not launches.
-const WRAPPED = /\b(wrapped|staked|liquid stak\w*|restaked)\b/i;
-const WRAPPED_NAMES = new Set([
-  "WBTC", "USDT0", "Binance Bitcoin", "Coinbase Wrapped BTC", "cbBTC",
-  "Wrapped Ether", "Wrapped SOL", "Bridged USDC", "Bridged USDT",
-]);
-const isWrappedOrStaked = (p: Protocol): boolean =>
-  WRAPPED.test(p.name) || WRAPPED_NAMES.has(p.name) ||
-  (p.category === "Liquid Staking" && /eth|sol|btc|avax|matic|dot/i.test(p.name));
+// A protocol "records no token" when DefiLlama carries neither a gecko id
+// nor a symbol for it. That is a statement about the record, not proof that
+// no token exists anywhere; the dashboard says so in plain words.
+const recordsNoToken = (p: Protocol): boolean => !p.gecko_id && !p.symbol;
+const alreadyTrades = (p: Protocol): boolean => !recordsNoToken(p);
 
-// Products of a parent that already trades a token, and chains' own canonical
-// bridges (their "token" would be the chain's), are not launch candidates.
-const PARENT_HAS_TOKEN = new Set([
-  "Coinbase Bridge", "Base Bridge", "CCIP", "Kraken Bitcoin", "Aster Bridge",
-  "Binance Bridge", "OKX Bridge", "Arbitrum Bridge", "Optimism Bridge",
-]);
-const isExcluded = (p: Protocol): boolean =>
-  isWrappedOrStaked(p) || PARENT_HAS_TOKEN.has(p.name) || p.category === "Canonical Bridge";
-
-// --- Peer valuation: median mcap/TVL of tokenized protocols per category ---
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  return s.length ? s[Math.floor(s.length / 2)] : 0;
+function ageDays(p: Protocol): number | null {
+  if (!p.listed_at) return null;
+  const listed = Date.parse(p.listed_at + "T00:00:00Z");
+  if (Number.isNaN(listed)) return null;
+  return Math.max(0, Math.round((asOfMs - listed) / 86_400_000));
 }
+
+// --- Who is a launch candidate ---------------------------------------------
+// Wrapped, staked and bridged products of a token that already trades are
+// not launches, and neither are canonical bridges (their "token" would be
+// the chain's own) or exchange products. The watchlist is the floor, never
+// the ceiling: every watchlist slug is on the board whatever these filters
+// say, and below-floor pre-token protocols join it, because finding them
+// early is the whole point of a radar.
+const EXCLUDED_CATEGORIES = new Set([
+  "Bridge", "Canonical Bridge", "Liquid Staking", "Liquid Restaking",
+  "Restaked BTC", "CEX",
+]);
+const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
+const VERSION_SUFFIX = /\s(v\d+|\d+\.\d+)$/i;
+const EXCHANGE_PREFIX =
+  /^(binance|coinbase|bybit|kraken|bitget|okx|bitfinex|gemini)\b/i;
+
+function isWrappedOrStakedProduct(p: Protocol): boolean {
+  return WRAPPED_WORD.test(p.name) || VERSION_SUFFIX.test(p.name);
+}
+function isCandidate(p: Protocol): boolean {
+  if (watchlist.has(p.slug)) return true; // the floor is always covered
+  if (!recordsNoToken(p)) return false;
+  if (p.category && EXCLUDED_CATEGORIES.has(p.category)) return false;
+  if (isWrappedOrStakedProduct(p)) return false;
+  if (EXCHANGE_PREFIX.test(p.name)) return false;
+  return p.tvl_usd >= 5_000_000;
+}
+
+// --- Peer valuation: what the market pays per TVL dollar -------------------
+// Tokenized peers in the same category set the multiple: median mcap/TVL,
+// each peer capped at 5x so a single moonshot cannot price the whole board,
+// and the median itself floored/capped to a sane band. Categories with too
+// few peers fall back to the global median, and the row says which happened.
+function median(xs: number[]): number {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+const clamp = (x: number, lo: number, hi: number): number =>
+  Math.max(lo, Math.min(hi, x));
+
 const peerRatios = new Map<string, number[]>();
 for (const p of all) {
-  if (hasToken(p) && p.mcap && p.tvl > 1e6) {
-    const r = Math.min(p.mcap / p.tvl, 20); // cap outliers
-    peerRatios.set(p.category, [...(peerRatios.get(p.category) ?? []), r]);
+  if (alreadyTrades(p) && p.mcap_usd && p.tvl_usd >= 5_000_000) {
+    const ratio = clamp(p.mcap_usd / p.tvl_usd, 0.01, 5);
+    const key = p.category ?? "Uncategorised";
+    peerRatios.set(key, [...(peerRatios.get(key) ?? []), ratio]);
   }
 }
-const globalRatio = median([...peerRatios.values()].flat()) || 0.5;
-const categoryRatio = (cat: string): { ratio: number; peers: number } => {
-  const xs = peerRatios.get(cat) ?? [];
-  return xs.length >= 3
-    ? { ratio: median(xs), peers: xs.length }
-    : { ratio: globalRatio, peers: xs.length };
-};
+const globalMultiple = clamp(
+  median([...peerRatios.values()].flat()) || 0.5, 0.05, 3,
+);
+function peerMultiple(category: string | null): {
+  multiple: number; peers: number; basis: string;
+} {
+  const xs = peerRatios.get(category ?? "Uncategorised") ?? [];
+  if (xs.length >= 3) {
+    return {
+      multiple: clamp(median(xs), 0.05, 3),
+      peers: xs.length,
+      basis: `median mcap/TVL of ${xs.length} tokenized ${category} peers`,
+    };
+  }
+  return {
+    multiple: globalMultiple,
+    peers: xs.length,
+    basis: `global median mcap/TVL (${xs.length} peers in category, too few to price alone)`,
+  };
+}
 
-// Categories whose users historically receive airdrops / points.
+// Momentum and patience adjust the multiple a little, never a lot: a
+// protocol whose TVL is growing into its launch is worth more than one
+// bleeding users, and one that has run for years with no token has more
+// pent-up distribution than last month's fork. Both factors are bounded so
+// TVL and the peer multiple stay the price; these only tilt it.
+function momentumFactor(p: Protocol): number {
+  const g = p.change_7d ?? 0;
+  return clamp(1 + g / 200, 0.8, 1.25); // +50% in a week -> x1.25 at most
+}
+function patienceFactor(p: Protocol): number {
+  const age = ageDays(p);
+  if (age === null) return 1;
+  if (age >= 730) return 1.15;
+  if (age >= 365) return 1.1;
+  if (age >= 180) return 1.05;
+  if (age < 60) return 0.9;
+  return 1;
+}
+function impliedValue(p: Protocol): {
+  value: number; multiple: number; peers: number; basis: string;
+} {
+  const peer = peerMultiple(p.category);
+  const raw =
+    p.tvl_usd * peer.multiple * momentumFactor(p) * patienceFactor(p);
+  return {
+    value: Math.max(1, Math.round(raw)),
+    multiple: peer.multiple,
+    peers: peer.peers,
+    basis: peer.basis,
+  };
+}
+
+// --- Launch score and risk score, factor by factor -------------------------
+// Categories whose users historically receive points or an airdrop.
 const FARMABLE: Record<string, number> = {
-  "Dexs": 10, "Derivatives": 10, "Lending": 9, "Prediction Market": 10,
-  "Bridge": 7, "Yield": 8, "Launchpad": 9, "DEX Aggregator": 8,
-  "Liquid Staking": 7, "CDP": 8, "RWA": 6, "CEX": 4, "Interface": 6,
+  "Dexs": 10, "Derivatives": 10, "Prediction Market": 10, "Launchpad": 9,
+  "Lending": 9, "DEX Aggregator": 8, "Yield": 8, "Risk Curators": 8,
+  "Onchain Capital Allocator": 8, "Restaking": 8, "Bridge": 7,
+  "Liquid Staking": 7, "CDP": 8, "RWA": 6, "Insurance": 6, "Payments": 6,
+  "Basis Trading": 8, "CeDeFi": 5, "Chain": 7, "Governance Incentives": 9,
+  "Staking Pool": 7, "Collateral Markets": 8, "Stablecoin Wrapper": 5,
 };
+// Categories with the worst hack / rug history, as a transparent prior.
 const CATEGORY_RISK: Record<string, number> = {
   "CEX": 6, "Bridge": 7, "Canonical Bridge": 7, "Launchpad": 8,
   "Derivatives": 6, "Prediction Market": 6, "RWA": 7, "SoFi": 8,
+  "Basis Trading": 6, "CeDeFi": 7, "Restaking": 6, "Risk Curators": 5,
 };
+const fmtUsd = (n: number): string =>
+  n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B`
+  : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M`
+  : `$${Math.round(n / 1e3)}K`;
 
 function launchFactors(p: Protocol): Factor[] {
-  const ageDays = p.listedAt ? (Date.now() / 1000 - p.listedAt) / 86400 : 0;
-  const tvlPts = Math.max(0, Math.min(30, (Math.log10(Math.max(p.tvl, 1)) - 5) * 10));
-  const growth = p.change7d ?? 0;
+  const age = ageDays(p);
+  const growth = p.change_7d ?? 0;
+  const tvlPts = clamp((Math.log10(Math.max(p.tvl_usd, 1)) - 6) * 12, 0, 30);
   return [
-    { label: "Ukuran TVL", points: Math.round(tvlPts), max: 30,
-      reason: `TVL $${(p.tvl / 1e6).toFixed(1)} jt — makin besar, makin besar nilai token kalau launching.` },
-    { label: "Momentum 7 hari", points: Math.round(Math.max(0, Math.min(15, 7.5 + growth / 2))), max: 15,
-      reason: `TVL berubah ${growth >= 0 ? "+" : ""}${growth.toFixed(1)}% dalam 7 hari.` },
-    { label: "Jangkauan chain", points: Math.min(15, p.chains.length * 2), max: 15,
-      reason: `Aktif di ${p.chains.length} chain (${p.chains.slice(0, 4).join(", ")}${p.chains.length > 4 ? ", …" : ""}).` },
-    { label: "Kategori rajin airdrop", points: FARMABLE[p.category] ?? 5, max: 10,
-      reason: `Kategori ${p.category} ${ (FARMABLE[p.category] ?? 5) >= 8 ? "sering bagi-bagi token ke pengguna awal" : "jarang bagi token, tapi tetap mungkin"}.` },
-    { label: "Umur protokol", points: ageDays > 730 ? 10 : ageDays > 365 ? 8 : ageDays > 180 ? 6 : ageDays > 90 ? 4 : 2, max: 10,
-      reason: ageDays ? `Terdaftar di DefiLlama sejak ${Math.round(ageDays)} hari lalu — cukup lama tanpa token biasanya berarti token sedang disiapkan.` : "Tanggal terdaftar tidak diketahui." },
-    { label: "Sudah diaudit", points: Number(p.audits) > 0 ? 10 : 3, max: 10,
-      reason: Number(p.audits) > 0 ? `Punya ${p.audits} audit tercatat.` : "Belum ada audit tercatat di DefiLlama." },
-    { label: "Kehadiran publik", points: (p.twitter ? 5 : 0) + (p.url ? 5 : 0), max: 10,
-      reason: `${p.twitter ? "Punya akun X" : "Tidak ada akun X tercatat"}, ${p.url ? "punya situs resmi" : "tidak ada situs tercatat"}.` },
+    { label: "TVL size", max: 30, points: Math.round(tvlPts),
+      reason: `TVL ${fmtUsd(p.tvl_usd)} — the bigger the base, the bigger a launch can be.` },
+    { label: "7-day momentum", max: 15,
+      points: Math.round(clamp(7.5 + growth / 2, 0, 15)),
+      reason: `TVL moved ${growth >= 0 ? "+" : ""}${growth.toFixed(1)}% in seven days.` },
+    { label: "Chain reach", max: 15, points: Math.min(15, p.chains.length * 2),
+      reason: `Live on ${p.chains.length} chain${p.chains.length === 1 ? "" : "s"} (${p.chains.slice(0, 4).join(", ")}${p.chains.length > 4 ? ", …" : ""}).` },
+    { label: "Airdrop-prone category", max: 10,
+      points: FARMABLE[p.category ?? ""] ?? 5,
+      reason: `${p.category ?? "Uncategorised"} ${(FARMABLE[p.category ?? ""] ?? 5) >= 8 ? "often pays early users in token" : "pays early users less often, but it happens"}.` },
+    { label: "Time with no token", max: 15,
+      points: age === null ? 5 : age >= 730 ? 15 : age >= 365 ? 12 : age >= 180 ? 9 : age >= 90 ? 6 : 3,
+      reason: age === null
+        ? "Listing date not recorded, so patience cannot be scored from the snapshot."
+        : `Tracked since ${p.listed_at} (${age} days) with no token recorded — a long wait usually means distribution is being prepared.` },
+    { label: "Above the house floor", max: 15,
+      points: watchlist.has(p.slug) ? 15 : p.tvl_usd >= 25_000_000 ? 10 : 6,
+      reason: watchlist.has(p.slug)
+        ? `On the snapshot watchlist: TVL at or above the ${fmtUsd(snapshot.floor_usd)} floor with no token recorded.`
+        : "Below the watchlist floor — an early find, smaller and less proven." },
   ];
 }
 
-// Transparent risk score: every point is explained in plain language.
-// 0 = safest, 100 = most dangerous. Factors are proxies from public data;
-// holder concentration and mint authority can only be checked once a token
-// exists, so the farm plan tells the reader exactly what to verify at launch.
+// Risk: 0 is safest, 100 most dangerous. Every point is explained. Holder
+// concentration and mint authority cannot be checked before a token exists,
+// so the farm plan tells the reader exactly what to verify at launch.
 function riskFactors(p: Protocol): Factor[] {
-  const ageDays = p.listedAt ? (Date.now() / 1000 - p.listedAt) / 86400 : 0;
-  const drop = p.change7d ?? 0;
+  const age = ageDays(p);
+  const drop = p.change_7d ?? 0;
   return [
-    { label: "Likuiditas / TVL tipis", max: 25,
-      points: p.tvl >= 1e8 ? 2 : p.tvl >= 1e7 ? 8 : p.tvl >= 1e6 ? 16 : 23,
-      reason: p.tvl >= 1e7
-        ? `TVL $${(p.tvl / 1e6).toFixed(1)} jt, cukup tebal — harga susah digoyang satu orang.`
-        : `TVL cuma $${(p.tvl / 1e6).toFixed(2)} jt. Likuiditas tipis = gampang rug-pull, harga bisa anjlok karena satu dompet besar keluar.` },
-    { label: "TVL sedang kabur", max: 20,
+    { label: "Thin TVL", max: 25,
+      points: p.tvl_usd >= 1e8 ? 2 : p.tvl_usd >= 5e7 ? 6 : p.tvl_usd >= 1e7 ? 12 : 20,
+      reason: p.tvl_usd >= 5e7
+        ? `TVL ${fmtUsd(p.tvl_usd)} is deep enough that one wallet cannot easily move it.`
+        : `TVL is only ${fmtUsd(p.tvl_usd)}. Thin liquidity is where rug-pulls live: one big wallet leaving can crater the price.` },
+    { label: "TVL fleeing", max: 20,
       points: drop <= -30 ? 20 : drop <= -15 ? 14 : drop <= -5 ? 8 : drop < 0 ? 4 : 0,
       reason: drop <= -15
-        ? `TVL turun ${drop.toFixed(1)}% dalam 7 hari — banyak pengguna cabut, tanda bahaya.`
-        : `TVL 7 hari ${drop >= 0 ? "naik" : "turun"} ${Math.abs(drop).toFixed(1)}%, tidak ada tanda kabur massal.` },
-    { label: "Belum diaudit", max: 20,
-      points: Number(p.audits) > 0 ? 2 : 16,
-      reason: Number(p.audits) > 0
-        ? `Sudah ${p.audits}× diaudit, kode pernah diperiksa pihak luar.`
-        : "Belum ada audit tercatat. Kode belum diperiksa = celah bisa dipakai orang dalam atau hacker." },
-    { label: "Protokol masih baru", max: 15,
-      points: ageDays > 730 ? 2 : ageDays > 365 ? 6 : ageDays > 180 ? 10 : 14,
-      reason: ageDays > 365
-        ? `Sudah jalan ${Math.round(ageDays / 30)} bulan, bukan proyek kemarin sore.`
-        : `Baru ${Math.max(1, Math.round(ageDays / 30))} bulan terdaftar. Proyek baru paling sering hilang bawa uang pengguna.` },
-    { label: "Terkonsentrasi di satu chain", max: 10,
-      points: p.chains.length >= 5 ? 1 : p.chains.length >= 3 ? 4 : p.chains.length === 2 ? 7 : 10,
+        ? `TVL fell ${Math.abs(drop).toFixed(1)}% in seven days — users are leaving, a warning sign.`
+        : `Seven-day TVL ${drop >= 0 ? "grew" : "eased"} ${Math.abs(drop).toFixed(1)}%, no sign of a rush for the exit.` },
+    { label: "Young protocol", max: 20,
+      points: age === null ? 12 : age >= 730 ? 2 : age >= 365 ? 6 : age >= 180 ? 11 : 17,
+      reason: age !== null && age >= 365
+        ? `Running for ${Math.round(age / 30)} months — not a project from last week.`
+        : "Young or undated in the snapshot. New projects are the ones that most often vanish with user funds." },
+    { label: "Single-chain concentration", max: 15,
+      points: p.chains.length >= 5 ? 2 : p.chains.length >= 3 ? 6 : p.chains.length === 2 ? 10 : 15,
       reason: p.chains.length >= 3
-        ? `Tersebar di ${p.chains.length} chain, tidak tergantung satu jaringan.`
-        : `Cuma di ${p.chains.length} chain. Kalau chain itu bermasalah atau timnya kabur, tidak ada jalan keluar lain.` },
-    { label: "Risiko kategori", max: 10,
-      points: CATEGORY_RISK[p.category] ?? 4,
-      reason: (CATEGORY_RISK[p.category] ?? 4) >= 7
-        ? `Kategori ${p.category} termasuk yang paling sering kena hack/rug secara historis.`
-        : `Kategori ${p.category} risikonya standar untuk DeFi.` },
+        ? `Spread over ${p.chains.length} chains, not hostage to one network.`
+        : `Only on ${p.chains.join(", ") || "one chain"}. If that chain or team fails, there is no second door.` },
+    { label: "Category risk", max: 20,
+      points: (CATEGORY_RISK[p.category ?? ""] ?? 4) * 2,
+      reason: (CATEGORY_RISK[p.category ?? ""] ?? 4) >= 7
+        ? `${p.category} is historically among the most hacked and rugged categories.`
+        : `${p.category ?? "This category"} carries standard DeFi risk, no worse.` },
   ];
 }
 
-function farmPlan(p: Protocol): string[] {
-  const base = [
-    `Buka situs resmi ${p.name}${p.url ? ` (${p.url})` : ""} dari link di DefiLlama saja — jangan klik link dari DM/komentar, itu modus phising paling umum.`,
-    "Pakai dompet baru khusus farming, jangan dompet utama. Isi seperlunya saja.",
-  ];
-  const byCat: Record<string, string[]> = {
-    "Dexs": ["Swap kecil bolak-balik seminggu sekali (volume konsisten lebih dinilai daripada sekali besar).", "Sediakan likuiditas di pool utama kalau ada, catat tanggal masuknya."],
-    "Lending": ["Deposit aset utama, pinjam sedikit, lalu bayar — tunjukkan aktivitas dua arah.", "Jaga health factor di atas 1,5 supaya tidak kena likuidasi."],
-    "Derivatives": ["Buka posisi kecil dengan leverage rendah, jangan all-in demi poin.", "Tutup posisi berkala supaya tercatat sebagai trader aktif."],
-    "Bridge": ["Bridge nominal kecil antar chain yang didukung, ulangi tiap beberapa minggu.", "Simpan bukti transaksi (hash) untuk klaim nanti."],
-    "Prediction Market": ["Pasang prediksi kecil di pasar yang ramai, jangan kejar odds besar.", "Aktif tiap minggu lebih baik daripada sekali taruhan besar."],
-    "CEX": ["Daftar dan verifikasi akun, lalu trading spot kecil secara rutin.", "Jangan simpan saldo besar di exchange — bukan kunci kamu, bukan koin kamu."],
+// --- Farm plans: concrete steps, with cost and time ------------------------
+// Each plan names what to do, roughly what it costs and how long it takes,
+// and ends with the launch-day checks that separate a real distribution
+// from a rug. Steps stay inside the gate's 20..600 character band.
+function farmSteps(p: Protocol): string[] {
+  const cat = p.category ?? "protocol";
+  const byCategory: Record<string, string[]> = {
+    "Dexs": [
+      "Swap small amounts back and forth once a week for 8+ weeks; steady volume beats one big trade. Budget about $5-20 in fees total.",
+      "Add liquidity to a main pool if one exists and leave it for at least a month; screenshot the deposit date for your records.",
+    ],
+    "Lending": [
+      "Deposit a main asset, borrow a little against it, then repay — two-way activity is what points programs reward. Keep health factor above 1.5.",
+      "Leave the deposit in for 30+ days; withdrawing after a day usually earns nothing. Cost is gas only, a few dollars.",
+    ],
+    "Derivatives": [
+      "Open small positions at low leverage (2-3x) a few times a week; never size up just for points. Risk only money you can lose.",
+      "Close and reopen periodically so you read as an active trader, and keep a simple log of dates and sizes.",
+    ],
+    "Prediction Market": [
+      "Place small predictions in busy markets once a week; do not chase long odds. A $10-50 bankroll is plenty to register activity.",
+      "Stay active across several market cycles instead of one big bet — consistency is the signal these programs score.",
+    ],
+    "Risk Curators": [
+      "Deposit into a curated vault with a small amount ($50-200) and leave it for a full quarter; curator points accrue over time, not per click.",
+      "Check the vault's underlying markets monthly and exit if allocations move into assets you do not understand.",
+    ],
+    "RWA": [
+      "Complete any KYC the issuer requires first — real-world-asset programs almost always gate distribution on identity checks.",
+      "Hold a small position for 60+ days and reinvest any yield; cost is the position itself plus a few dollars of gas.",
+    ],
+    "Restaking": [
+      "Restake a modest amount through the official app and delegate to an operator with a public track record; leave it staked 60+ days.",
+      "Understand the slashing risk before depositing: restaked funds can be penalised for operator faults, so size small.",
+    ],
+    "Yield": [
+      "Deposit into a main vault and let it compound for 30-90 days; frequent hopping usually resets loyalty-style points.",
+      "Harvest rewards monthly rather than daily to keep gas under a few dollars total.",
+    ],
+    "Basis Trading": [
+      "Deposit a small amount into the basis vault and hold through at least one funding-rate cycle (about a month).",
+      "Watch the vault's reported APY weekly; if it collapses or turns negative for two weeks, withdraw and reassess.",
+    ],
+    "Chain": [
+      "Bridge a small amount in and use two or three native apps weekly — chain airdrops reward breadth of activity over 8+ weeks.",
+      "Keep at least a few dollars of the gas token in the wallet so you are never stuck unable to transact.",
+    ],
+    "CDP": [
+      "Mint a small amount of the stablecoin against collateral you understand, keeping the ratio comfortably above liquidation.",
+      "Hold the position 30+ days and repay in full once, so both mint and repay activity are on record.",
+    ],
   };
-  const steps = byCat[p.category] ?? [
-    `Pakai fitur utama ${p.name} secara rutin dengan nominal kecil.`,
-    "Ikuti pengumuman resmi soal poin/testnet di akun X resminya.",
+  const specific = byCategory[cat] ?? [
+    `Use ${p.name}'s main ${cat} feature with a small amount once a week for 8+ weeks; regular use is what distribution programs measure.`,
+    "Follow the official announcement channel for points or testnet phases, and join only through links from the official site.",
   ];
   return [
-    ...base, ...steps,
-    "Saat token launching, CEK DULU sebelum beli: (1) likuiditas dikunci atau tidak, (2) mint authority masih aktif atau sudah dicabut, (3) holder terbesar pegang berapa persen — kalau satu dompet pegang >20%, itu tanda rug-pull.",
-    "Klaim airdrop hanya dari situs resmi yang diumumkan akun X resmi. Tidak ada klaim yang minta seed phrase — yang minta itu penipu.",
+    `Open ${p.name} only from its official site or the DefiLlama listing — never from a DM or comment link; that is the most common phishing route. Takes 2 minutes.`,
+    "Use a fresh wallet kept only for farming, funded with a small amount you can afford to lose. Never farm from your main wallet.",
+    ...specific,
+    "Budget honestly: a few dollars of gas per protocol per month is normal. If farming one protocol would cost more than about $25 in fees, skip it and pick another row.",
+    "At launch, check before buying: is liquidity locked, is mint authority revoked, and does one wallet hold over 20%? Any bad answer means walk away.",
+    "Claim any airdrop only from the site the official account announces. No real claim ever asks for a seed phrase — anyone asking is a scammer.",
   ];
 }
 
-const candidates = all
-  .filter((p) => !hasToken(p) && !isExcluded(p) && p.tvl >= 250_000)
-  .map((p) => {
-    const { ratio, peers } = categoryRatio(p.category);
-    const impliedValue = Math.round(p.tvl * ratio);
-    const lf = launchFactors(p);
-    const rf = riskFactors(p);
-    const launchScore = lf.reduce((s, f) => s + f.points, 0);
-    const riskScore = rf.reduce((s, f) => s + f.points, 0);
-    const riskLevel = riskScore >= 55 ? "TINGGI" : riskScore >= 35 ? "SEDANG" : "RENDAH";
-    return {
-      name: p.name, slug: p.slug, category: p.category, chains: p.chains,
-      tvl: Math.round(p.tvl), change1d: p.change1d, change7d: p.change7d,
-      audits: Number(p.audits) || 0, listedAt: p.listedAt,
-      url: p.url, twitter: p.twitter, description: p.description,
-      impliedValue, peerMultiple: Number(ratio.toFixed(3)), peerCount: peers,
-      launchScore, launchFactors: lf,
-      riskScore, riskLevel, riskFactors: rf,
-      beginnerSafe: riskScore < 35 && p.tvl >= 5e6 && Number(p.audits) > 0,
-      farmPlan: farmPlan(p),
-    };
-  })
-  .sort((a, b) => b.impliedValue - a.impliedValue)
-  .map((row, i) => ({ rank: i + 1, ...row }));
+// --- Build the board ---------------------------------------------------------
+type Row = ReturnType<typeof buildRow>;
+function buildRow(p: Protocol) {
+  const v = impliedValue(p);
+  const lf = launchFactors(p);
+  const rf = riskFactors(p);
+  const launchScore = lf.reduce((s, f) => s + f.points, 0);
+  const riskScore = rf.reduce((s, f) => s + f.points, 0);
+  return {
+    slug: p.slug,
+    name: p.name,
+    rank: 0, // filled after sorting
+    implied_value_usd: v.value,
+    farm_steps: farmSteps(p),
+    category: p.category ?? "Uncategorised",
+    chains: p.chains,
+    tvl_usd: p.tvl_usd,
+    change_7d: p.change_7d,
+    listed_at: p.listed_at,
+    age_days: ageDays(p),
+    on_watchlist: watchlist.has(p.slug),
+    peer_multiple: Number(v.multiple.toFixed(3)),
+    peer_count: v.peers,
+    value_basis: v.basis,
+    momentum_factor: Number(momentumFactor(p).toFixed(3)),
+    patience_factor: patienceFactor(p),
+    launch_score: launchScore,
+    launch_factors: lf,
+    risk_score: riskScore,
+    risk_level: riskScore >= 55 ? "HIGH" : riskScore >= 35 ? "MEDIUM" : "LOW",
+    risk_factors: rf,
+    beginner_safe: riskScore < 35 && p.tvl_usd >= 50_000_000,
+  };
+}
+
+const rows: Row[] = all
+  .filter(isCandidate)
+  .map(buildRow)
+  .sort((a, b) =>
+    b.implied_value_usd - a.implied_value_usd || a.slug.localeCompare(b.slug))
+  .map((row, i) => ({ ...row, rank: i + 1 }));
+
+// The already-trading side of the snapshot, shown separately on the page so
+// a reader can see the peers that price the board — and never confuse a
+// token that exists with one that is still to come.
+const tradedPeers = all
+  .filter((p) => alreadyTrades(p) && p.mcap_usd && p.tvl_usd >= 5_000_000)
+  .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0))
+  .slice(0, 24)
+  .map((p) => ({
+    slug: p.slug, name: p.name, category: p.category ?? "Uncategorised",
+    tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd,
+    multiple: Number(clamp((p.mcap_usd ?? 0) / p.tvl_usd, 0.01, 5).toFixed(3)),
+  }));
 
 const board = {
-  title: "Token Launch Radar — protokol tanpa token, diurutkan dari nilai launching tersirat",
-  generatedAt: new Date().toISOString(),
-  source: snapshot.source, snapshotFetchedAt: snapshot.fetchedAt,
+  title: "Neon Radar — pre-token protocols ranked by implied launch value",
+  as_of: snapshot.as_of,
+  source: snapshot.source,
+  floor_usd: snapshot.floor_usd,
   methodology:
-    "Watchlist = protokol DefiLlama tanpa token (symbol kosong/'-'), bukan produk wrapped/staked dari aset yang sudah diperdagangkan, TVL >= $250rb. " +
-    "Nilai tersirat = TVL × median rasio mcap/TVL protokol se-kategori yang sudah punya token (dibatasi maks 20×). " +
-    "Skor launching dan skor risiko dihitung dari faktor-faktor yang ditampilkan satu per satu di tiap baris — tidak ada angka misterius.",
-  count: candidates.length,
-  rows: candidates,
+    "Candidates record no token on DefiLlama (no gecko_id, no symbol) and are not wrapped, staked, bridged or exchange products; " +
+    "every watchlist slug is included and below-floor pre-token protocols join it. Implied value = TVL x median mcap/TVL of tokenized peers " +
+    "in the same category (peers capped at 5x, median banded 0.05-3x, global median when a category has under 3 peers), tilted by bounded " +
+    "7-day momentum (x0.80-1.25) and time-with-no-token (x0.90-1.15) factors. Launch and risk scores print every factor behind them.",
+  count: rows.length,
+  watchlist_covered: rows.filter((r) => r.on_watchlist).length,
+  beginner_safe: rows.filter((r) => r.beginner_safe).length,
+  rows,
 };
 
-mkdirSync(join(root, "dashboard"), { recursive: true });
-writeFileSync(join(root, "board.json"), JSON.stringify(board, null, 2));
-writeFileSync(join(root, "dossier.json"), JSON.stringify({
-  generatedAt: board.generatedAt, source: snapshot.source,
-  watchlist: candidates.length,
-  beginnerSafe: candidates.filter((c) => c.beginnerSafe).length,
-  byRisk: {
-    RENDAH: candidates.filter((c) => c.riskLevel === "RENDAH").length,
-    SEDANG: candidates.filter((c) => c.riskLevel === "SEDANG").length,
-    TINGGI: candidates.filter((c) => c.riskLevel === "TINGGI").length,
-  },
-  top10: candidates.slice(0, 10).map((c) => ({ rank: c.rank, name: c.name, impliedValue: c.impliedValue, riskScore: c.riskScore })),
-  note: "dossier.json ringkasan lokal; ganti dengan keluaran vendor/makefun-board.ts dari kit resmi sebelum submit bila kit menyediakannya.",
-}, null, 2));
-writeFileSync(join(root, "dashboard", "data.js"),
-  "// Generated by main.ts — do not edit by hand.\nwindow.RADAR = " +
-  JSON.stringify({ generatedAt: board.generatedAt, source: snapshot.source, rows: candidates }) + ";\n");
+// --- Write the output --------------------------------------------------------
+// board.json for the gate, the dashboard copied through with its data file,
+// screenshots copied through, then dossier.json exactly as buildDossier
+// writes it from the output dashboard and screenshots. The data file is
+// named z-data.js so that in the dossier's path-ordered source text the
+// page's own html/css/js come before the generated data.
+mkdirSync(outputDir, { recursive: true });
+writeFileSync(join(outputDir, "board.json"), JSON.stringify(board, null, 2));
 
-console.log(`board.json: ${candidates.length} rows, top = ${candidates[0]?.name} ($${candidates[0]?.impliedValue.toLocaleString()})`);
-console.log(`beginner-safe: ${candidates.filter((c) => c.beginnerSafe).length}, high-risk: ${candidates.filter((c) => c.riskLevel === "TINGGI").length}`);
+cpSync(join(root, "dashboard"), join(outputDir, "dashboard"), {
+  recursive: true,
+});
+cpSync(join(root, "screenshots"), join(outputDir, "screenshots"), {
+  recursive: true,
+});
+
+const pageData = {
+  as_of: snapshot.as_of,
+  // No URL in the page data: the dashboard must render with no network and
+  // name no network address anywhere in its files.
+  source: snapshot.source.replace(/https?:\/\/\S+/g, "DefiLlama public API"),
+  floor_usd: snapshot.floor_usd,
+  global_multiple: Number(globalMultiple.toFixed(3)),
+  rows,
+  traded_peers: tradedPeers,
+};
+writeFileSync(
+  join(outputDir, "dashboard", "z-data.js"),
+  "// Generated by main.ts from the sealed snapshot. Do not edit by hand.\n" +
+    "window.RADAR = " + JSON.stringify(pageData) + ";\n",
+);
+
+const dossier = buildDossier(outputDir, { text_max_bytes: 65_536 });
+writeFileSync(join(outputDir, "dossier.json"), dossier);
+
+console.log(
+  `board.json: ${rows.length} rows, watchlist covered ` +
+    `${board.watchlist_covered}/${watchlist.size}, beginner-safe ` +
+    `${board.beginner_safe}, top = ${rows[0]?.name} ` +
+    `(${fmtUsd(rows[0]?.implied_value_usd ?? 0)})`,
+);
+console.log(`dossier.json: ${dossier.length} bytes`);

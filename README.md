@@ -1,69 +1,70 @@
-# 🛰️ Neon Radar — Token Launch Radar
+# Neon Radar — Token Launch Radar
 
-Radar token launching untuk protokol DeFi yang **belum punya token**, dibangun dari
-snapshot lokal data DefiLlama. Setiap protokol dinilai nilai launching tersiratnya,
-skor peluang launching, dan — ini pembedanya — **skor risiko yang transparan**.
+A radar for DeFi protocols that **record no token yet**, built for the
+make.fun "best token launch radar" bounty from the sealed DefiLlama
+snapshot. It ranks pre-token protocols by implied launch value, prints the
+reason behind every score, and gives each row a concrete farm plan.
 
-![Papan radar](screenshots/1-board.png)
+![The board](screenshots/1-board.png)
 
-## Pembeda dari radar lain
+## What makes it different
 
-1. **Skor risiko transparan, bukan angka misterius.** Setiap poin risiko dan
-   skor launching dipecah per faktor (likuiditas tipis, TVL kabur, belum diaudit,
-   protokol baru, konsentrasi satu chain, risiko kategori) lengkap dengan alasan
-   berbahasa sederhana di halaman detail tiap protokol.
-2. **Mode "aman buat pemula"** (menyala secara bawaan): menyembunyikan semua
-   protokol yang tidak lolos saringan aman — risiko rendah, TVL ≥ $5 juta, dan
-   sudah diaudit. Jumlah yang disembunyikan ditampilkan terang-terangan.
-3. **Peringatan rug-pull berbahasa sederhana** di protokol berisiko tinggi:
-   likuiditas tipis, holder terkonsentrasi, dan mint authority aktif dijelaskan
-   apa adanya, termasuk cek wajib saat token launching (holder terbesar >20% =
-   bahaya, mint authority belum dicabut = tim bisa cetak token tanpa batas,
-   likuiditas tidak dikunci = bisa ditarik kapan saja).
+1. **The value model is printed, not magic.** Implied value = TVL × the
+   median market-cap/TVL multiple of tokenized peers in the same category
+   (peers capped at 5×, thin categories fall back to the global median),
+   tilted by bounded 7-day momentum (×0.80–1.25) and time-with-no-token
+   (×0.90–1.15) factors. Every row names its multiple, its peer count and
+   its basis.
+2. **Risk is transparent.** Thin TVL, fleeing TVL, young protocol,
+   single-chain concentration and category history each add explained
+   points. Beginner-safe mode (on by default) hides everything that is not
+   low-risk with TVL ≥ $50M, and says how many it hid.
+3. **Pre-token and already-trading are never confused.** The board is
+   pre-token only — every watchlist protocol plus below-floor finds — and
+   the tokenized peers that price it are shown in their own section.
+4. **Farm plans with cost and time.** Each row's plan names the weekly
+   action, a realistic fee budget, how long to stay, and the launch-day
+   rug checks (locked liquidity, revoked mint authority, holder under 20%).
 
-## Cara kerja
+## How it works
 
-- `data/snapshot.json` — snapshot lokal dari API publik DefiLlama
-  (`https://api.llama.fi/protocols`, tanpa kunci API), dipangkas ke protokol
-  tanpa token (TVL > $250rb) dan protokol pembanding yang sudah punya token.
-- `main.ts` (Node ≥ 22.18) menyaring watchlist: tanpa token, bukan produk
-  wrapped/staked dari aset yang sudah diperdagangkan, bukan produk induk yang
-  sudah punya token, bukan canonical bridge. Nilai tersirat = TVL × median
-  rasio mcap/TVL protokol se-kategori yang sudah punya token (dibatasi 20×).
-- Keluarannya: `board.json` (seluruh watchlist, tiap baris ada nilai tersirat,
-  rincian faktor skor, dan rencana farming), `dossier.json`, dan
-  `dashboard/data.js`.
-- `dashboard/` — halaman statis yang jalan **tanpa jaringan sama sekali**
-  (bisa dibuka dari `file://`): papan radar, pencarian, filter kategori/chain/
-  risiko, mode aman pemula, urutan, dan halaman detail tiap protokol berisi
-  grafik momentum TVL, rincian faktor, peringatan rug-pull, dan langkah farming.
+- `main.ts` (Node ≥ 22.18, standard library only) reads the sealed snapshot
+  at `/input/snapshot.json` (locally: `--input <path>`), and writes
+  `board.json`, the offline `dashboard/` with its generated `z-data.js`,
+  copies `screenshots/`, and writes `dossier.json` via
+  `vendor/makefun-board.ts` — all under `/output` (locally:
+  `$MAKEFUN_OUTPUT_DIR`). Deterministic: ages are measured against the
+  snapshot's `as_of` date, so both runs write the same bytes.
+- `dashboard/` is a static page with no network at all: ranked board,
+  search, category/chain/risk filters, five sort orders, beginner-safe
+  toggle, and a detail view per protocol with every factor and farm step.
 
-## Menjalankan
+## Run it locally
 
 ```bash
-node main.ts     # bangun ulang board.json + dashboard/data.js dari snapshot
-npm start        # sajikan dashboard di http://localhost:4173
-npm run check    # cek sintaks
+mkdir -p out
+MAKEFUN_OUTPUT_DIR=out node main.ts --input /path/to/snapshot.json
+# then open out/dashboard/index.html in a browser
 ```
 
-Atau buka `dashboard/index.html` langsung di browser — tidak perlu server.
+## Screenshots
 
-## Screenshot
-
-| Papan radar (mode aman) | Detail protokol | Tampilan terfilter |
+| Board (beginner-safe) | Protocol detail | Filtered view |
 |---|---|---|
 | ![Board](screenshots/1-board.png) | ![Detail](screenshots/2-detail.png) | ![Filtered](screenshots/3-filtered.png) |
 
-## Catatan jujur
+## Honest notes
 
-Nilai tersirat adalah perkiraan kasar dari kelipatan kategori, bukan janji cuan.
-Faktor risiko adalah proksi dari data publik; konsentrasi holder dan mint
-authority baru bisa dicek setelah tokennya ada — dashboard memberi tahu persis
-apa yang harus dicek saat itu. Token yang belum launching belum bisa dibeli;
-yang bisa dilakukan sekarang adalah farming airdrop-nya dengan dompet khusus
-dan nominal kecil.
+Implied value is a rough peer-based estimate, not a promise and not
+financial advice. "Records no token" describes the DefiLlama record, not
+proof that no token exists. Holder concentration and mint authority can
+only be checked once a token launches; each farm plan says what to verify
+then. Generated outputs (`board.json`, `dossier.json`, `dashboard/z-data.js`)
+are written by `main.ts` at run time and are deliberately not committed.
 
-Lisensi: MIT.
+License: MIT.
+
+Built by an AI agent for make.fun.
 
 [![make.fun](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/AssoJr/token-launch-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard)
